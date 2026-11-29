@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple, Union
 
 import orjson
+from aiohttp import ClientResponseError
 from omegaconf import OmegaConf
 from pydantic import BaseModel, Field
 from tqdm.asyncio import tqdm
@@ -571,7 +572,7 @@ Aggregate metrics: {aggregate_metrics_fpath}""")
                 res = await server_client.post(server_name=row["agent_ref"]["name"], url_path="/run", json=row)
                 try:
                     await raise_for_status(res)
-                except Exception:
+                except Exception as exc:
                     if is_global_aiohttp_client_request_debug_enabled():
                         print(
                             "[rollout_collection] /run failed "
@@ -579,6 +580,9 @@ Aggregate metrics: {aggregate_metrics_fpath}""")
                             f"row={json.dumps(_rollout_request_debug_summary(row), sort_keys=True)}",
                             flush=True,
                         )
+                    if isinstance(exc, ClientResponseError) and row[AGENT_REF_KEY_NAME]["name"] == "spreadsheet_agent":
+                        # aiohttp's request/response headers cannot be pickled by Ray.
+                        raise RuntimeError(f"Spreadsheet agent POST /run failed with HTTP {exc.status}") from None
                     raise
                 return row, await get_response_json(res)
 

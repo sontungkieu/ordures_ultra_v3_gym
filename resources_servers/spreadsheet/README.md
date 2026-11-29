@@ -380,6 +380,11 @@ engine, isolation, and I/O failures are environment errors (HTTP 503 / failed
 rollout), never silently zero rewards. Configure the trainer to retry/drop failed
 episodes rather than treating infrastructure failures as policy mistakes.
 
+If the backend rejects an HTTP request, look for `Spreadsheet backend request
+failed` in the Gym resource-server log. `upstream_status` is the backend status
+and `reason` is a fixed label such as `queue_full` or `session_conflict`.
+The rollout error includes the HTTP status returned by the agent's `/run`.
+
 Content-caused failures count as failed edits, not engine failures: arguments
 over the 128 KiB escaped-JSON limit, values Gym's HTTP client cannot encode, and
 a model-produced workbook that LibreOffice cannot open or recalculate within its

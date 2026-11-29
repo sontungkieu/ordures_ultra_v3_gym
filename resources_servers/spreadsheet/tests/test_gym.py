@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import Request, Response
+from fastapi import HTTPException, Request, Response
 
 
 pytest.importorskip("nemo_gym", reason="Gym adapter tests run in the existing Gym runtime")
@@ -129,7 +129,6 @@ def queued_request(index):
 
 @pytest.mark.asyncio
 async def test_4000_pending_responses_are_bounded_and_completed_cache_does_not_block_admission(monkeypatch):
-    from fastapi import HTTPException
     from nemo_gym.openai_utils import NeMoGymResponse
 
     server = agent()
@@ -340,6 +339,50 @@ def test_service_tool_rejection_is_returned_to_the_model(monkeypatch):
     response = client.post("/list_sheets", json={}, headers={"X-Spreadsheet-Operation-Id": "c"})
     assert response.status_code == 200
     assert response.json() == {"ok": False, "error_type": "tool_error", "error": "Unknown tool"}
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "path", "endpoint", "reason"),
+    [
+        (
+            503,
+            b'{"detail":"Service queue is full; retry with backoff"}',
+            "/sessions/private-id/operations",
+            "operations",
+            "queue_full",
+        ),
+        (409, b'{"detail":"private-detail"}', "/sessions/private-id/operations", "operations", "session_conflict"),
+        (502, b"<html>private-detail</html>", "/jobs/private-id", "jobs", "upstream_http_error"),
+    ],
+)
+async def test_service_http_failure_keeps_safe_diagnostics(monkeypatch, caplog, status, body, path, endpoint, reason):
+    from resources_servers.spreadsheet import app as adapter_module
+    from resources_servers.spreadsheet.app import SpreadsheetConfig, SpreadsheetResourcesServer
+
+    upstream = SimpleNamespace(status=status, read=AsyncMock(return_value=body), release=MagicMock())
+    monkeypatch.setattr(adapter_module, "gym_request", AsyncMock(return_value=upstream))
+    config = SpreadsheetConfig(
+        host="127.0.0.1",
+        port=8003,
+        entrypoint="app.py",
+        name="test",
+        service_url="http://service:8088",
+        api_key="x" * 40,
+        session_secret_key="y" * 40,
+    )
+    server = SpreadsheetResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+
+    with pytest.raises(HTTPException) as error:
+        await server._call("GET" if endpoint == "jobs" else "POST", path)
+
+    assert error.value.status_code == 503
+    assert error.value.detail["upstream_status"] == status
+    assert error.value.detail["reason"] == reason
+    assert f"endpoint={endpoint} upstream_status={status} reason={reason}" in caplog.text
+    for private in ("private-detail", "private-id", "http://service:8088", "x" * 40):
+        assert private not in caplog.text
+        assert private not in json.dumps(error.value.detail)
+    upstream.release.assert_called_once_with()
 
 
 def verify_body():

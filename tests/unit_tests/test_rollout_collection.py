@@ -1,5 +1,6 @@
 
 import json
+import pickle
 from asyncio import Future
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -7,6 +8,9 @@ from unittest.mock import AsyncMock, MagicMock
 import orjson
 import pytest
 import yaml
+from aiohttp import ClientResponseError, RequestInfo
+from multidict import CIMultiDict, CIMultiDictProxy
+from yarl import URL
 
 import nemo_gym.rollout_collection
 from nemo_gym.base_resources_server import AggregateMetrics, AggregateMetricsRequest
@@ -112,6 +116,32 @@ class TestRolloutCollection:
             assert "do not log this" not in captured.out
         else:
             assert "[rollout_collection] /run failed" not in captured.out
+
+    @pytest.mark.parametrize("agent_name", ["spreadsheet_agent", "other_agent"])
+    async def test_run_examples_keeps_spreadsheet_http_failure_pickleable(self, monkeypatch, agent_name):
+        url = URL("http://private-service/run")
+        headers = CIMultiDictProxy(CIMultiDict({"Authorization": "Bearer private-value"}))
+        error = ClientResponseError(RequestInfo(url, "POST", headers, url), (), status=500, headers=headers)
+        error.response_content = b"private-body"
+        mock_server_client = MagicMock()
+        mock_server_client.post = AsyncMock(return_value=MagicMock())
+
+        class MockHelper(RolloutCollectionHelper):
+            def setup_server_client(self, *args, **kwargs):
+                return mock_server_client
+
+        monkeypatch.setattr(nemo_gym.rollout_collection, "raise_for_status", AsyncMock(side_effect=error))
+        row = {AGENT_REF_KEY_NAME: {"name": agent_name}}
+
+        if agent_name == "spreadsheet_agent":
+            with pytest.raises(RuntimeError) as failure:
+                await next(MockHelper().run_examples([row]))
+            restored = pickle.loads(pickle.dumps(failure.value))
+            assert str(restored) == "Spreadsheet agent POST /run failed with HTTP 500"
+        else:
+            with pytest.raises(ClientResponseError) as failure:
+                await next(MockHelper().run_examples([row]))
+            assert failure.value is error
 
     def test_preprocess_rows_with_prompt_config(self, tmp_path: Path) -> None:
         """prompt_config builds responses_create_params.input from template."""

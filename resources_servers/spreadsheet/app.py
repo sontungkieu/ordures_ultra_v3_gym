@@ -1,6 +1,8 @@
 """Lightweight NeMo Gym adapter to a separately deployed spreadsheet service."""
 
 import asyncio
+from json import JSONDecodeError
+from logging import getLogger
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -18,6 +20,15 @@ from nemo_gym.base_resources_server import (
 from nemo_gym.server_utils import get_response_json
 from nemo_gym.server_utils import request as gym_request
 from resources_servers.spreadsheet.schemas import MAX_ARGUMENT_BYTES, TOOL_MODELS, encode_arguments
+
+
+logger = getLogger(__name__)
+_UPSTREAM_ERROR_REASONS = {
+    (503, "Service queue is full; retry with backoff"): "queue_full",
+    (409, "Operation ID was reused with different input"): "operation_id_conflict",
+    (409, "Unknown job"): "unknown_job",
+}
+_UPSTREAM_STATUS_REASONS = {401: "authentication_failed", 403: "access_denied", 409: "session_conflict"}
 
 
 class ToolRejection(Exception):
@@ -68,15 +79,40 @@ class SpreadsheetResourcesServer(SimpleResourcesServer):
             **({"json": payload} if payload is not None else {}),
         )
         try:
-            result = await get_response_json(response)
+            try:
+                result = await get_response_json(response)
+            except JSONDecodeError:
+                if response.status < 400:
+                    raise
+                result = None
             if response.status == 400 and isinstance(result, dict) and result.get("error_type") == "tool_error":
                 # The service rejected the model's own call before queueing it:
                 # that is an observation for the model, not an outage.
                 raise ToolRejection(str(result["detail"]))
             if response.status >= 400:
-                # Do not include remote URLs, credentials, or filesystem paths.
+                detail = result.get("detail") if isinstance(result, dict) else None
+                if not isinstance(detail, str):
+                    detail = ""
+                reason = _UPSTREAM_ERROR_REASONS.get(
+                    (response.status, detail), _UPSTREAM_STATUS_REASONS.get(response.status, "upstream_http_error")
+                )
+                endpoint = "jobs" if path.startswith("/jobs/") else path.rsplit("/", 1)[-1]
+                if endpoint not in {"sessions", "operations", "execution", "jobs", "close"}:
+                    endpoint = "other"
+                logger.warning(
+                    "Spreadsheet backend request failed endpoint=%s upstream_status=%d reason=%s",
+                    endpoint,
+                    response.status,
+                    reason,
+                )
                 raise HTTPException(
-                    503, {"error_type": "environment_error", "error": "Spreadsheet service rejected the operation"}
+                    503,
+                    {
+                        "error_type": "environment_error",
+                        "error": "Spreadsheet service rejected the operation",
+                        "upstream_status": response.status,
+                        "reason": reason,
+                    },
                 )
             return result
         finally:
