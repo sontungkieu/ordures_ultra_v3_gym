@@ -1,4 +1,4 @@
-"""Apply a pinned three-file service overlay; keep dependencies, state and keys.
+"""Apply a service overlay or adjust capacity using the live source as the base.
 
 Default is read-only preflight. --apply backs up config/receipt, builds a fresh
 source directory, gracefully stops the exact idle PID and restarts it. Failed
@@ -7,11 +7,10 @@ directly on the service node when the Bridge write guard excludes /opt.
 """
 
 import argparse
-from contextlib import closing
 import hashlib
 import json
 import os
-from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -22,6 +21,8 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
+from pathlib import Path
 from uuid import uuid4
 
 
@@ -76,7 +77,7 @@ def idle(state):
         pending = db.execute("SELECT count(*) FROM jobs WHERE status IN ('QUEUED','RUNNING')").fetchone()[0]
         opened = db.execute("SELECT count(*) FROM sessions WHERE state='OPEN'").fetchone()[0]
     if pending or opened:
-        raise ValueError("Service has open sessions or pending jobs; no process was stopped")
+        raise ValueError(f"Service has {opened} open sessions and {pending} pending jobs; no process was stopped")
 
 
 def graceful_stop(pid, config):
@@ -129,7 +130,7 @@ def ready(process, port, expected_queue=None, timeout=300):
     raise TimeoutError("Service readiness deadline exceeded")
 
 
-def preflight_source(python, source, config, patches):
+def preflight_source(python, source, config, file_hashes, capacity):
     """Validate imports and every workbook while the old API is still running.
 
     This is a read-only child: it does not construct Store, probe the Python
@@ -138,18 +139,17 @@ def preflight_source(python, source, config, patches):
     code = r'''
 import hashlib, json, sys, time
 from pathlib import Path
-source, config, patches = map(Path, sys.argv[1:])
+source, config = map(Path, sys.argv[1:3])
+file_hashes, capacity = map(json.loads, sys.argv[3:])
 sys.path.insert(0, str(source))
 started = time.monotonic()
 from resources_servers.spreadsheet.service import app, workbook, catalog
-manifest = json.loads((patches / "PATCH.json").read_text())
-for name in ("app.py", "state.py", "workbook.py"):
+for name, expected in file_hashes.items():
     p = source / "resources_servers/spreadsheet/service" / name
-    assert hashlib.sha256(p.read_bytes()).hexdigest() == manifest["files"][name]
+    assert hashlib.sha256(p.read_bytes()).hexdigest() == expected
 assert Path(app.__file__).resolve() == (source / "resources_servers/spreadsheet/service/app.py").resolve()
-assert app.ServiceConfig.model_fields["max_pending"].default == 4000
 values = json.loads(config.read_text())
-values["max_pending"] = 4000
+values.update(capacity)
 cfg = app.ServiceConfig.model_validate(values)
 print(json.dumps({"event":"SERVICE_IMPORT_PREFLIGHT_OK","seconds":round(time.monotonic()-started,3)}), flush=True)
 original_hash = catalog.sha256_file
@@ -167,7 +167,8 @@ print(json.dumps({"event":"SERVICE_CATALOG_PREFLIGHT_OK","tasks":len(tasks.tasks
 '''
     env = dict(os.environ, PYTHONPATH=str(source), PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
     env.pop("PYTHONHOME", None)
-    subprocess.run([python, "-B", "-u", "-c", code, str(source), str(config), str(patches)],
+    subprocess.run([python, "-B", "-u", "-c", code, str(source), str(config),
+                    json.dumps(file_hashes), json.dumps(capacity)],
                    cwd=source, env=env, check=True, timeout=900)
 
 
@@ -185,17 +186,49 @@ def validate_overlay(patches, source):
     return manifest
 
 
+def capacity_overlay(source):
+    path = source / FILES["app.py"]
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Expected a regular service app.py")
+    original = path.read_bytes()
+    field = rb"(?m)^    max_pending: int = Field\(default=([0-9][0-9_]*), ge=1, le=(10000|100_000)\)\r?$"
+    matches = list(re.finditer(field, original))
+    if len(matches) != 1:
+        raise ValueError("Active source has an unfamiliar max_pending field")
+    match = matches[0]
+    start, end = match.span(2)
+    candidate = original[:start] + b"100_000" + original[end:]
+    compile(candidate, str(path), "exec")
+    return {"app.py": candidate}, {
+        "files": {"app.py": hashlib.sha256(candidate).hexdigest()},
+        "previous": {"app.py": hashlib.sha256(original).hexdigest()},
+        "max_pending_default": int(match.group(1)),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--service-root", type=Path, required=True)
-    parser.add_argument("--patch-dir", type=Path, required=True)
+    source_mode = parser.add_mutually_exclusive_group(required=True)
+    source_mode.add_argument("--patch-dir", type=Path)
+    source_mode.add_argument("--capacity-only", action="store_true")
+    parser.add_argument("--max-pending", type=int)
+    parser.add_argument("--job-workers", type=int)
+    parser.add_argument("--libreoffice-workers", type=int)
     parser.add_argument("--expected-hostname", required=True)
     parser.add_argument("--expected-pid", type=int, required=True)
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     if socket.gethostname() != args.expected_hostname:
         parser.error("Wrong service node")
-    root, patches = args.service_root.resolve(), args.patch_dir.resolve()
+    root = args.service_root.resolve()
+    capacity = {
+        key: getattr(args, key) for key in ("max_pending", "job_workers", "libreoffice_workers")
+        if getattr(args, key) is not None
+    }
+    if not all(1 <= value <= {"max_pending": 100_000, "job_workers": 64, "libreoffice_workers": 16}[key]
+               for key, value in capacity.items()):
+        parser.error("Capacity exceeds the supported service limits")
     config, pid_file = root / "private/service.json", root / "service-process.json"
     before, receipt_body = config.read_bytes(), pid_file.read_bytes()
     original, receipt = json.loads(before), json.loads(receipt_body)
@@ -210,14 +243,28 @@ def main():
     argv = proc.joinpath("cmdline").read_bytes().decode().split("\0")
     environment = dict(x.split("=", 1) for x in proc.joinpath("environ").read_bytes().decode().split("\0") if "=" in x)
     source = Path(environment["PYTHONPATH"]).resolve()
-    manifest = validate_overlay(patches, source)
+    if args.capacity_only:
+        overlay, manifest = capacity_overlay(source)
+    else:
+        patches = args.patch_dir.resolve()
+        manifest = validate_overlay(patches, source)
+        overlay = {name: (patches / name).read_bytes() for name in FILES}
+    old_queue = original.get("max_pending", manifest.get("max_pending_default", 4000))
+    capacity.setdefault("max_pending", old_queue if args.capacity_only else 4000)
+    source_commit = manifest.get("source_commit")
     state = Path(original["state_root"])
     idle(state)
-    emit("SERVICE_UPDATE_PREFLIGHT_OK", pid=pid, source_commit=manifest["source_commit"], max_pending=4000)
+    previous_capacity = {
+        "max_pending": old_queue,
+        "job_workers": original.get("job_workers", 8),
+        "libreoffice_workers": original.get("libreoffice_workers", 2),
+    }
+    emit("SERVICE_UPDATE_PREFLIGHT_OK", pid=pid, source_commit=source_commit,
+         previous_capacity=previous_capacity, **capacity)
     if not args.apply:
         return
 
-    update = root / ("update-" + manifest["source_commit"][:12] + "-" + uuid4().hex[:8])
+    update = root / ("update-" + (source_commit or "capacity")[:12] + "-" + uuid4().hex[:8])
     update.mkdir(mode=0o700)
     private_file(update / "service.json.before", before)
     private_file(update / "service-process.json.before", receipt_body)
@@ -225,15 +272,20 @@ def main():
     if any(p.is_symlink() for p in source.rglob("*")):
         raise ValueError("Unexpected symlink in dependency bundle source")
     shutil.copytree(source, new_source, ignore=shutil.ignore_patterns("__pycache__"))
-    for name, relative in FILES.items():
-        (new_source / relative).write_bytes((patches / name).read_bytes())
+    for name, content in overlay.items():
+        target = new_source / FILES[name]
+        if digest(target) != manifest["previous"][name]:
+            raise ValueError("Live source changed during preparation")
+        target.write_bytes(content)
     # Shared-storage cold reads must not consume the API readiness window or
     # take down the old service before the new source/catalog has been checked.
-    preflight_source(argv[0], new_source, config, patches)
-    changed = dict(original, max_pending=4000)
+    preflight_source(argv[0], new_source, config, manifest["files"], capacity)
+    changed = dict(original, **capacity)
     new_body = (json.dumps(changed, indent=2) + "\n").encode()
     credentials = {p: digest(p) for p in (Path(original["api_key_file"]), root / "private/gym.private.yaml")}
-    record = {"status": "prepared", "source_commit": manifest["source_commit"], "old_pid": pid,
+    record = {"status": "prepared", "source_commit": source_commit, "capacity": capacity,
+              "previous_capacity": previous_capacity,
+              "source_files": manifest["files"], "previous_files": manifest["previous"], "old_pid": pid,
               "old_source": str(source), "new_source": str(new_source), "config": str(config),
               "state_preserved": str(state), "manifest_sha256": receipt["manifest_sha256"]}
 
@@ -256,7 +308,7 @@ def main():
     try:
         atomic(config, new_body)
         process = launch(argv[0], new_source, config, update / "service.log")
-        health = ready(process, changed["port"], expected_queue=4000)
+        health = ready(process, changed["port"], expected_queue=capacity["max_pending"])
         if any(digest(p) != expected for p, expected in credentials.items()):
             raise ValueError("Service credentials changed during deployment")
         atomic(pid_file, (json.dumps(dict(receipt, pid=process.pid, config_sha256=digest(config),
@@ -274,7 +326,8 @@ def main():
         atomic(config, before)
         restored = launch(argv[0], source, config, update / "rollback.log")
         ready(restored, original["port"])
-        atomic(pid_file, (json.dumps(dict(receipt, pid=restored.pid), indent=2) + "\n").encode())
+        atomic(pid_file, (json.dumps(dict(receipt, pid=restored.pid, source_root=str(source),
+            log=str(update / "rollback.log")), indent=2) + "\n").encode())
         record.update(status="rolled_back", rollback_pid=restored.pid)
         save()
         emit("SERVICE_UPDATE_ROLLED_BACK", receipt=str(update / "deployment.json"), failure_type=type(error).__name__)

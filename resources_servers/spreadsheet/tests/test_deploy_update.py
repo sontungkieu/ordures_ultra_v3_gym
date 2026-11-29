@@ -4,7 +4,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from resources_servers.spreadsheet.packaging.deploy_service_update import FILES, atomic, digest, idle, ready, validate_overlay
+from resources_servers.spreadsheet.packaging.deploy_service_update import (
+    FILES,
+    atomic,
+    capacity_overlay,
+    digest,
+    idle,
+    ready,
+    validate_overlay,
+)
 from resources_servers.spreadsheet.service.app import ServiceConfig
 
 
@@ -47,6 +55,33 @@ def test_overlay_rejects_additional_files(tmp_path):
         validate_overlay(patches, source)
 
 
+@pytest.mark.parametrize(("default", "ceiling"), [(256, "10000"), (4000, "10000"), (4000, "100_000")])
+def test_capacity_overlay_changes_only_queue_ceiling(tmp_path, default, ceiling):
+    source = tmp_path / FILES["app.py"]
+    source.parent.mkdir(parents=True)
+    before = (
+        "class ServiceConfig:\n"
+        "    job_workers: int = Field(default=8, ge=1, le=64)\n"
+        f"    max_pending: int = Field(default={default}, ge=1, le={ceiling})\n"
+    ).encode()
+    source.write_bytes(before)
+
+    files, manifest = capacity_overlay(tmp_path)
+
+    assert files == {"app.py": before.replace(ceiling.encode(), b"100_000")}
+    assert manifest["previous"] == {"app.py": digest(source)}
+    assert manifest["max_pending_default"] == default
+    assert source.read_bytes() == before
+
+
+def test_capacity_overlay_rejects_unknown_service_shape(tmp_path):
+    source = tmp_path / FILES["app.py"]
+    source.parent.mkdir(parents=True)
+    source.write_text("class ServiceConfig:\n    max_pending = 99\n")
+    with pytest.raises(ValueError, match="unfamiliar"):
+        capacity_overlay(tmp_path)
+
+
 def test_atomic_config_restore_preserves_exact_bytes_and_mode(tmp_path):
     path = tmp_path / "config.json"
     before = b'{"state_root":"unchanged"}\n'
@@ -83,8 +118,8 @@ def test_service_queue_default_is_4000(tmp_path):
 
 
 def test_ready_wrong_queue_is_diagnosed_without_waiting_for_timeout(monkeypatch):
-    from contextlib import contextmanager
     import io
+    from contextlib import contextmanager
 
     @contextmanager
     def response(*args, **kwargs):

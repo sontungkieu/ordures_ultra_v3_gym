@@ -18,6 +18,14 @@ config/launch receipt, gửi SIGTERM qua pidfd và khởi động source mới b
 venv hiện có. Queue service thành 4000; worker count, catalog, state, credential,
 dependency và runtime VAI/SH giữ nguyên. `/health.max_pending` xác nhận queue.
 
+Để chỉ nâng capacity của backend đang chạy, dùng `--capacity-only
+--max-pending 100000` thay cho `--patch-dir`. Helper tạo overlay từ source của
+PID đang chạy và nâng trần schema của `max_pending` trong đúng file `app.py`.
+Có thể truyền thêm `--job-workers` và `--libreoffice-workers` để cập nhật hai
+pool trong cùng lần restart. Dừng các client để queue và session rút hết
+trước khi chạy preflight, rồi mới thêm `--apply`. Sau khi health xác nhận
+giới hạn mới, dùng trực tiếp `check_live_service.py` để kiểm tra tool và reward.
+
 Nếu source mới không ready, script dừng đúng process mới và phục hồi config,
 source cũ cùng launch receipt có PID mới. Không dùng SIGKILL; log và deployment
 receipt nằm trong thư mục `update-<commit>-<uuid>` dưới service root. Script có
