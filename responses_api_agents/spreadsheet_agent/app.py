@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import time
+from collections import OrderedDict
 from typing import List
 from uuid import uuid4
 
@@ -38,7 +39,7 @@ from responses_api_agents.simple_agent.app import (
 
 
 class SpreadsheetAgentConfig(SimpleAgentConfig):
-    max_pending_responses: int = Field(default=4000, ge=1, le=10000)
+    max_pending_responses: int = Field(default=4000, ge=1, le=100_000)
     max_concurrent_responses: int = Field(default=32, ge=1, le=1024)
     completed_response_cache_size: int = Field(default=4000, ge=1, le=10000)
     completed_response_ttl_seconds: float = Field(default=300, gt=0)
@@ -47,18 +48,23 @@ class SpreadsheetAgentConfig(SimpleAgentConfig):
 class SpreadsheetAgent(SimpleAgent):
     config: SpreadsheetAgentConfig
     response_tasks: dict = Field(default_factory=dict, exclude=True)
-    response_completed_at: dict = Field(default_factory=dict, exclude=True)
+    response_completed_at: OrderedDict[str, float] = Field(default_factory=OrderedDict, exclude=True)
     _response_slots: asyncio.Semaphore | None = PrivateAttr(default=None)
 
     def _prune_responses(self):
         now = time.monotonic()
-        for key, completed in list(self.response_completed_at.items()):
+        # Callbacks insert entries in completion order, so only the oldest can
+        # need eviction when the cache is at its size or age limit.
+        while self.response_completed_at:
+            key = next(iter(self.response_completed_at))
+            completed = self.response_completed_at[key]
             if (
-                now - completed > self.config.completed_response_ttl_seconds
-                or len(self.response_completed_at) > self.config.completed_response_cache_size
+                now - completed <= self.config.completed_response_ttl_seconds
+                and len(self.response_completed_at) <= self.config.completed_response_cache_size
             ):
-                self.response_completed_at.pop(key)
-                self.response_tasks.pop(key, None)
+                break
+            self.response_completed_at.popitem(last=False)
+            self.response_tasks.pop(key, None)
 
     def _response_finished(self, key, task):
         # A disconnected HTTP caller must not leave a shielded task exception
@@ -77,7 +83,7 @@ class SpreadsheetAgent(SimpleAgent):
         key = hashlib.sha256(json.dumps([cookie_values, body.model_dump()], sort_keys=True).encode()).hexdigest()
         self._prune_responses()
         if key not in self.response_tasks:
-            pending = sum(not task.done() for _, task in self.response_tasks.values())
+            pending = len(self.response_tasks) - len(self.response_completed_at)
             if pending >= self.config.max_pending_responses:
                 raise HTTPException(503, "Spreadsheet agent pending response queue is full")
             if self._response_slots is None:

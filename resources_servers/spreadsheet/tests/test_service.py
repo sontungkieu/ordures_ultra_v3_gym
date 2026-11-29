@@ -1,4 +1,6 @@
+import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from resources_servers.spreadsheet.service.app import ServiceConfig, create_app
 from resources_servers.spreadsheet.tests.test_state import state  # noqa: F401
@@ -14,6 +16,19 @@ def client_for(tmp_path, state):
         api_key_file=key,
     )
     return TestClient(create_app(config, store=state))
+
+
+def test_service_config_supports_100000_pending_jobs(tmp_path):
+    config = {
+        "manifest": tmp_path / "manifest.jsonl",
+        "data_root": tmp_path / "data",
+        "state_root": tmp_path / "state",
+        "api_key_file": tmp_path / "key",
+    }
+    assert ServiceConfig(**config).max_pending == 4000
+    assert ServiceConfig(**config, max_pending=100_000).max_pending == 100_000
+    with pytest.raises(ValidationError, match="max_pending"):
+        ServiceConfig(**config, max_pending=100_001)
 
 
 def test_service_auth_validation_idempotency_and_body_limit(tmp_path, state):

@@ -91,9 +91,19 @@ starts at completion, and completed entries do not consume pending queue slots.
 Retries share the original task even if their HTTP caller disconnects. The
 service's `max_pending: 4000` separately bounds queued plus running workbook
 operations; its worker count and LibreOffice pool size are unchanged. These are
-admission limits, not a claim of 4,000 simultaneous LibreOffice executions.
-Existing service JSON must explicitly receive the new `max_pending` value on
-deployment. No NeMo RL/VAI source or training shell changes are required.
+admission limits. Both `max_pending_responses` and `max_pending` accept up to
+100,000. The agent limits apply per Gym worker process. Setting `num_workers: 96`
+and `max_concurrent_responses: 256` permits up to 24,576 active agent responses
+across those workers. For roughly 100,000 pending responses across 96 workers,
+set `max_pending_responses: 1042` per worker. A setting of 100,000 per worker
+permits up to 9.6 million pending responses across those workers.
+
+Set `max_pending` separately in the controller's service JSON. The controller
+reads that config on startup. Its `job_workers` execute workbook jobs, and
+`libreoffice_workers` is a shared pool used only when a job needs recalculation.
+Read-only operations such as `list_sheets` and `inspect_range` use job workers
+without taking a LibreOffice slot. The adapter's `operation_timeout` includes
+time spent waiting in the service queue.
 
 ## Tool interface and supported semantics
 

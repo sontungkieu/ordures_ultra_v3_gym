@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException, Request, Response
+from pydantic import ValidationError
 
 
 pytest.importorskip("nemo_gym", reason="Gym adapter tests run in the existing Gym runtime")
@@ -125,6 +126,16 @@ async def test_retried_responses_share_one_agent_execution():
 
 def queued_request(index):
     return Request({"type": "http", "headers": [(b"cookie", f"spreadsheet_test=session-{index}".encode())]})
+
+
+def test_agent_config_supports_96_workers_and_100000_pending_responses():
+    values = agent().config.model_dump()
+    assert values["max_pending_responses"] == 4000
+    values.update(num_workers=96, max_concurrent_responses=256, max_pending_responses=100_000)
+    config = SpreadsheetAgentConfig.model_validate(values)
+    assert (config.num_workers, config.max_concurrent_responses, config.max_pending_responses) == (96, 256, 100_000)
+    with pytest.raises(ValidationError, match="max_pending_responses"):
+        SpreadsheetAgentConfig.model_validate(dict(values, max_pending_responses=100_001))
 
 
 @pytest.mark.asyncio
