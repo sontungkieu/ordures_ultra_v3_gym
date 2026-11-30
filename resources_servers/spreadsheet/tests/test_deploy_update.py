@@ -82,6 +82,30 @@ def test_capacity_overlay_rejects_unknown_service_shape(tmp_path):
         capacity_overlay(tmp_path)
 
 
+@pytest.mark.parametrize("office_limit", [16, 48])
+def test_capacity_overlay_supports_48_libreoffice_workers(tmp_path, office_limit):
+    app = tmp_path / FILES["app.py"]
+    app.parent.mkdir(parents=True)
+    app.write_text(
+        "class ServiceConfig:\n"
+        "    max_pending: int = Field(default=4000, ge=1, le=10000)\n"
+        f"    libreoffice_workers: int = Field(default=2, ge=1, le={office_limit})\n"
+    )
+    engine = app.with_name("engines.py")
+    engine.write_text(
+        "class LibreOfficePool:\n"
+        "    def __init__(self, workers, timeout):\n"
+        f"        if not 1 <= workers <= {office_limit} or not 1 <= timeout <= 600:\n"
+        "            raise ValueError('worker limit')\n"
+    )
+
+    files, manifest = capacity_overlay(tmp_path, libreoffice_workers=48)
+
+    assert b"libreoffice_workers: int = Field(default=2, ge=1, le=48)" in files["app.py"]
+    assert b"if not 1 <= workers <= 48 or not 1 <= timeout <= 600:" in files["engines.py"]
+    assert manifest["previous"] == {"app.py": digest(app), "engines.py": digest(engine)}
+
+
 def test_atomic_config_restore_preserves_exact_bytes_and_mode(tmp_path):
     path = tmp_path / "config.json"
     before = b'{"state_root":"unchanged"}\n'

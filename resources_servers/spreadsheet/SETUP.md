@@ -21,8 +21,9 @@ dependency và runtime VAI/SH giữ nguyên. `/health.max_pending` xác nhận q
 Để chỉ nâng capacity của backend đang chạy, dùng `--capacity-only
 --max-pending 100000` thay cho `--patch-dir`. Helper tạo overlay từ source của
 PID đang chạy và nâng trần schema của `max_pending` trong đúng file `app.py`.
-Có thể truyền thêm `--job-workers` và `--libreoffice-workers` để cập nhật hai
-pool trong cùng lần restart. Dừng các client để queue và session rút hết
+Có thể truyền thêm `--job-workers 48 --libreoffice-workers 48` để đặt cả hai
+pool lên 48 trong cùng lần restart. Với hơn 16 LibreOffice worker, overlay
+nâng trần của cả schema service lẫn LibreOffice pool. Dừng các client để queue và session rút hết
 trước khi chạy preflight, rồi mới thêm `--apply`. Sau khi health xác nhận
 giới hạn mới, dùng trực tiếp `check_live_service.py` để kiểm tra tool và reward.
 

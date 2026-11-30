@@ -36,7 +36,7 @@ class LibreOfficePool:
         workers: int = 2,
         timeout: float = 120,
     ):
-        if not 1 <= workers <= 16 or not 1 <= timeout <= 600:
+        if not 1 <= workers <= 48 or not 1 <= timeout <= 600:
             raise ValueError("Invalid LibreOffice pool size or timeout")
         self.root, self.python, self.soffice, self.timeout = root, python, soffice, timeout
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)

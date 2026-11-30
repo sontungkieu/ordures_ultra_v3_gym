@@ -32,7 +32,7 @@ class ServiceConfig(BaseModel):
     soffice: str = "/usr/bin/soffice"
     code_python: str = "/usr/bin/python3"
     runtime_paths: list[str] = Field(default_factory=list)
-    libreoffice_workers: int = Field(default=2, ge=1, le=16)
+    libreoffice_workers: int = Field(default=2, ge=1, le=48)
     job_workers: int = Field(default=8, ge=1, le=64)
     max_pending: int = Field(default=4000, ge=1, le=100_000)
     recalc_timeout: int = Field(default=120, ge=1, le=600)

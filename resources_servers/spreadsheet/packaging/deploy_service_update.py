@@ -27,7 +27,8 @@ from uuid import uuid4
 
 
 MODULE = "resources_servers.spreadsheet.service.app"
-FILES = {name: "resources_servers/spreadsheet/service/" + name for name in ("app.py", "state.py", "workbook.py")}
+SERVICE_SOURCE = Path("resources_servers/spreadsheet/service")
+FILES = {name: SERVICE_SOURCE / name for name in ("app.py", "state.py", "workbook.py")}
 
 
 def digest(path):
@@ -186,7 +187,7 @@ def validate_overlay(patches, source):
     return manifest
 
 
-def capacity_overlay(source):
+def capacity_overlay(source, libreoffice_workers=None):
     path = source / FILES["app.py"]
     if path.is_symlink() or not path.is_file():
         raise ValueError("Expected a regular service app.py")
@@ -198,10 +199,30 @@ def capacity_overlay(source):
     match = matches[0]
     start, end = match.span(2)
     candidate = original[:start] + b"100_000" + original[end:]
-    compile(candidate, str(path), "exec")
-    return {"app.py": candidate}, {
-        "files": {"app.py": hashlib.sha256(candidate).hexdigest()},
-        "previous": {"app.py": hashlib.sha256(original).hexdigest()},
+    previous = {"app.py": original}
+    overlay = {"app.py": candidate}
+    if libreoffice_workers is not None and libreoffice_workers > 16:
+        engine_path = source / SERVICE_SOURCE / "engines.py"
+        if engine_path.is_symlink() or not engine_path.is_file():
+            raise ValueError("Expected a regular service engines.py")
+        previous["engines.py"] = engine_path.read_bytes()
+        overlay["app.py"], config_matches = re.subn(
+            rb"(?m)^(    libreoffice_workers: int = Field\(default=[0-9]+, ge=1, le=)(?:16|48)(\)\r?)$",
+            rb"\g<1>48\2",
+            candidate,
+        )
+        overlay["engines.py"], engine_matches = re.subn(
+            rb"(?m)^(        if not 1 <= workers <= )(?:16|48)( or not 1 <= timeout <= 600:\r?)$",
+            rb"\g<1>48\2",
+            previous["engines.py"],
+        )
+        if config_matches != 1 or engine_matches != 1:
+            raise ValueError("Active source has an unfamiliar LibreOffice pool limit")
+    for name, content in overlay.items():
+        compile(content, str(source / SERVICE_SOURCE / name), "exec")
+    return overlay, {
+        "files": {name: hashlib.sha256(content).hexdigest() for name, content in overlay.items()},
+        "previous": {name: hashlib.sha256(content).hexdigest() for name, content in previous.items()},
         "max_pending_default": int(match.group(1)),
     }
 
@@ -226,7 +247,7 @@ def main():
         key: getattr(args, key) for key in ("max_pending", "job_workers", "libreoffice_workers")
         if getattr(args, key) is not None
     }
-    if not all(1 <= value <= {"max_pending": 100_000, "job_workers": 64, "libreoffice_workers": 16}[key]
+    if not all(1 <= value <= {"max_pending": 100_000, "job_workers": 64, "libreoffice_workers": 48}[key]
                for key, value in capacity.items()):
         parser.error("Capacity exceeds the supported service limits")
     config, pid_file = root / "private/service.json", root / "service-process.json"
@@ -244,7 +265,7 @@ def main():
     environment = dict(x.split("=", 1) for x in proc.joinpath("environ").read_bytes().decode().split("\0") if "=" in x)
     source = Path(environment["PYTHONPATH"]).resolve()
     if args.capacity_only:
-        overlay, manifest = capacity_overlay(source)
+        overlay, manifest = capacity_overlay(source, args.libreoffice_workers)
     else:
         patches = args.patch_dir.resolve()
         manifest = validate_overlay(patches, source)
@@ -273,7 +294,7 @@ def main():
         raise ValueError("Unexpected symlink in dependency bundle source")
     shutil.copytree(source, new_source, ignore=shutil.ignore_patterns("__pycache__"))
     for name, content in overlay.items():
-        target = new_source / FILES[name]
+        target = new_source / SERVICE_SOURCE / name
         if digest(target) != manifest["previous"][name]:
             raise ValueError("Live source changed during preparation")
         target.write_bytes(content)
